@@ -12,7 +12,7 @@ A Rust CLI tool that fetches workout data from the Concept2 online API and expor
 ## Tech Stack
 
 - **Language**: Rust (2021 edition)
-- **Dependencies**: reqwest, tokio, influxdb2, chrono, serde
+- **Dependencies**: reqwest, tokio, serde, serde_json, chrono
 - **Deployment**: Docker + Docker Compose
 
 ## CI/CD (Forgejo Actions)
@@ -37,14 +37,11 @@ A Rust CLI tool that fetches workout data from the Concept2 online API and expor
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `CONCEPT2_API_TOKEN` | Yes | - | API token from concept2.com |
-| `INFLUX_URL` | Yes* | - | InfluxDB URL (e.g., `http://localhost:8086`) |
-| `INFLUX_ORG` | Yes* | - | InfluxDB organization |
-| `INFLUX_BUCKET` | Yes* | - | InfluxDB bucket name |
-| `INFLUX_TOKEN` | Yes* | - | InfluxDB API token |
-| `STATE_FILE` | No | `/data/state.json` | Path to store sync state |
-| `LOG_LEVEL` | No | `INFO` | Log level (DEBUG, INFO, WARN, ERROR) |
+| `CONCEPT2_VM_URL` | Yes* | - | VictoriaMetrics URL (e.g., `http://localhost:8428`) |
+| `CONCEPT2_STATE_FILE` | No | `/data/state.json` | Path to store sync state |
+| `CONCEPT2_LOG_LEVEL` | No | `INFO` | Log level (DEBUG, INFO, WARN, ERROR) |
 
-*Required if InfluxDB export is desired.
+*Required if VictoriaMetrics export is desired.
 
 ## Build & Run
 
@@ -64,9 +61,6 @@ Or with Docker:
 docker build -t concept2-influxdb .
 docker run -d --name concept2-influxdb \
   -e CONCEPT2_API_TOKEN=xxx \
-  -e INFLUX_URL=http://influxdb:8086 \
-  -e INFLUX_ORG=myorg \
-  -e INFLUX_BUCKET=workouts \
-  -e INFLUX_TOKEN=xxx \
+  -e CONCEPT2_VM_URL=http://victoriametrics:8428 \
   concept2-influxdb
 ```

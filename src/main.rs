@@ -1,7 +1,4 @@
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
-use futures::stream;
-use influxdb2::Client as InfluxClient;
-use influxdb2::models::DataPoint;
+use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, error, info};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -26,10 +23,7 @@ struct Config {
     api_token: String,
     state_file: PathBuf,
     log_level: String,
-    influx_url: Option<String>,
-    influx_org: Option<String>,
-    influx_bucket: Option<String>,
-    influx_token: Option<String>,
+    vm_url: Option<String>,
 }
 
 impl Config {
@@ -43,10 +37,7 @@ impl Config {
             api_token: std::env::var("CONCEPT2_API_TOKEN")?,
             state_file,
             log_level: std::env::var("CONCEPT2_LOG_LEVEL").unwrap_or_else(|_| "INFO".to_string()),
-            influx_url: std::env::var("CONCEPT2_INFLUX_URL").ok(),
-            influx_org: std::env::var("CONCEPT2_INFLUX_ORG").ok(),
-            influx_bucket: std::env::var("CONCEPT2_INFLUX_BUCKET").ok(),
-            influx_token: std::env::var("CONCEPT2_INFLUX_TOKEN").ok(),
+            vm_url: std::env::var("CONCEPT2_VM_URL").ok(),
         })
     }
 }
@@ -150,47 +141,71 @@ fn save_state(config: &Config, state: &SyncState) -> Result<(), Box<dyn std::err
 }
 
 impl Config {
-    fn influxdb_enabled(&self) -> bool {
-        self.influx_url.is_some()
-            && self.influx_org.is_some()
-            && self.influx_bucket.is_some()
-            && self.influx_token.is_some()
+    fn victoriametrics_enabled(&self) -> bool {
+        self.vm_url.is_some()
     }
 }
 
-async fn write_to_influxdb(
-    client: &InfluxClient,
-    bucket: &str,
+async fn write_to_victoriametrics(
+    client: &Client,
+    vm_url: &str,
     workout: &WorkoutMetrics,
     workout_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let timestamp_ns = if workout.timestamp > 0.0 {
-        let secs = workout.timestamp as i64;
-        Utc.timestamp_opt(secs, 0).unwrap().timestamp_nanos_opt().unwrap_or(0)
+    let timestamp_ms = if workout.timestamp > 0.0 {
+        (workout.timestamp * 1000.0) as i64
     } else {
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        chrono::Utc::now().timestamp_millis()
     };
 
-    let point = DataPoint::builder("workouts")
-        .tag("workout_id", workout_id)
-        .tag("username", &workout.username)
-        .tag("machine_type", &workout.machine_type)
-        .tag("workout_type", &workout.workout_type)
-        .tag("date", &workout.date)
-        .field("distance_meters", workout.distance)
-        .field("duration_seconds", workout.duration)
-        .field("calories", workout.calories)
-        .field("stroke_rate_avg", workout.spm)
-        .field("heart_rate_avg", workout.hr)
-        .field("rest_distance", workout.rest_distance)
-        .field("rest_time", workout.rest_time)
-        .timestamp(timestamp_ns)
-        .build()?;
+    let fields = [
+        ("workouts_distance_meters", workout.distance),
+        ("workouts_duration_seconds", workout.duration),
+        ("workouts_calories", workout.calories),
+        ("workouts_stroke_rate_avg", workout.spm),
+        ("workouts_heart_rate_avg", workout.hr),
+        ("workouts_rest_distance", workout.rest_distance),
+        ("workouts_rest_time", workout.rest_time),
+    ];
 
-    client.write(bucket, stream::iter(vec![point])).await?;
+    let mut lines = Vec::new();
+    for (metric_name, value) in fields {
+        let line = serde_json::json!({
+            "metric": {
+                "__name__": metric_name,
+                "workout_id": workout_id,
+                "username": &workout.username,
+                "machine_type": &workout.machine_type,
+                "workout_type": &workout.workout_type,
+                "date": &workout.date,
+            },
+            "values": [value],
+            "timestamps": [timestamp_ms],
+        });
+        lines.push(serde_json::to_string(&line)?);
+    }
 
-    info!("Wrote workout {} to InfluxDB", workout_id);
-    Ok(())
+    let body = format!("{}\n", lines.join("\n"));
+
+    let resp = client
+        .post(format!("{}/api/v1/import", vm_url))
+        .header(reqwest::header::CONTENT_TYPE, "text/plain")
+        .body(body)
+        .send()
+        .await?;
+
+    if resp.status().is_success() {
+        info!("Wrote workout {} to VictoriaMetrics", workout_id);
+        Ok(())
+    } else {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        Err(format!(
+            "VictoriaMetrics returned {}: {}",
+            status, err_text
+        )
+        .into())
+    }
 }
 
 // ============================================================================
@@ -400,7 +415,7 @@ async fn sync_once(
     user_id: &str,
     username: &str,
     state: SyncState,
-    influx: Option<(&InfluxClient, &str)>,
+    vm: Option<(&Client, &str)>,
 ) -> Result<SyncState, Box<dyn std::error::Error>> {
     let updated_after = state.last_synced_at.clone();
     info!(
@@ -417,14 +432,18 @@ async fn sync_once(
         let wid = workout.id.to_string();
         let workout_metrics = workout_to_metrics(&workout, username);
 
-        let write_result = if let Some((client, bucket)) = influx {
-            write_to_influxdb(client, bucket, &workout_metrics, &wid).await
+        let write_result = if let Some((client, url)) = vm {
+            write_to_victoriametrics(client, url, &workout_metrics, &wid).await
         } else {
             Ok(())
         };
 
         if let Err(e) = write_result {
-            return Err(format!("Failed to write workout {} to InfluxDB: {}", wid, e).into());
+            return Err(format!(
+                "Failed to write workout {} to VictoriaMetrics: {}",
+                wid, e
+            )
+            .into());
         }
 
         new_count += 1;
@@ -446,11 +465,11 @@ async fn run_sync(
     config: &Config,
     user_id: &str,
     username: &str,
-    influx: Option<(InfluxClient, &str)>,
+    vm: Option<(Client, String)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let influx_ref = influx.as_ref().map(|(c, b)| (c, *b));
+    let vm_ref = vm.as_ref().map(|(c, u)| (c, u.as_str()));
     let state = load_state(config);
-    let new_state = sync_once(config, user_id, username, state, influx_ref).await?;
+    let new_state = sync_once(config, user_id, username, state, vm_ref).await?;
 
     if let Err(e) = save_state(config, &new_state) {
         error!("Failed to save state: {}", e);
@@ -460,19 +479,15 @@ async fn run_sync(
 }
 
 async fn run_once(config: Config, user_id: String, username: String) {
-    let influx_enabled = config.influxdb_enabled();
-    let influx_ref = if influx_enabled {
-        let client = InfluxClient::new(
-            config.influx_url.as_ref().unwrap(),
-            config.influx_org.as_ref().unwrap(),
-            config.influx_token.as_ref().unwrap(),
-        );
-        Some((client, config.influx_bucket.as_ref().unwrap().as_str()))
+    let vm_enabled = config.victoriametrics_enabled();
+    let vm_ref = if vm_enabled {
+        let client = Client::new();
+        Some((client, config.vm_url.as_ref().unwrap().clone()))
     } else {
         None
     };
 
-    if let Err(e) = run_sync(&config, &user_id, &username, influx_ref).await {
+    if let Err(e) = run_sync(&config, &user_id, &username, vm_ref).await {
         eprintln!("Sync failed: {}", e);
         std::process::exit(1);
     }
@@ -501,7 +516,7 @@ async fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("FATAL: Missing required config: {}", e);
-            eprintln!("Required: CONCEPT2_API_TOKEN, CONCEPT2_INFLUX_* vars (optional)");
+            eprintln!("Required: CONCEPT2_API_TOKEN, CONCEPT2_VM_URL (optional)");
             std::process::exit(1);
         }
     };
@@ -523,10 +538,7 @@ async fn main() {
     info!("  concept2_api_base: {}", config.concept2_api_base);
     info!("  state_file: {}", config.state_file.display());
     info!("  log_level: {}", config.log_level);
-    info!("  influx_url: {}", config.influx_url.as_deref().unwrap_or("not set"));
-    info!("  influx_org: {}", config.influx_org.as_deref().unwrap_or("not set"));
-    info!("  influx_bucket: {}", config.influx_bucket.as_deref().unwrap_or("not set"));
-    info!("  influx_token: {}", if config.influx_token.is_some() { "***" } else { "not set" });
+    info!("  vm_url: {}", config.vm_url.as_deref().unwrap_or("not set"));
 
     debug!("Authenticating with Concept2 API...");
     let (user_id, username) = match fetch_user_id(&config).await {
@@ -540,4 +552,118 @@ async fn main() {
 
     debug!("Starting sync...");
     run_once(config, user_id, username).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VM_IMAGE: &str = "victoriametrics/victoria-metrics:v1.101.0";
+    const CONTAINER_NAME: &str = "concept2-e2e-vm";
+
+    #[tokio::test]
+    async fn test_write_to_victoriametrics() {
+        // Clean up any previous container, then start VictoriaMetrics
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", CONTAINER_NAME])
+            .output();
+
+        std::process::Command::new("docker")
+            .args([
+                "run", "-d",
+                "--name", CONTAINER_NAME,
+                "-p", "8428",
+                VM_IMAGE,
+                "-storageDataPath=/data",
+                "-retentionPeriod=10y",
+                "-httpListenAddr=:8428",
+            ])
+            .output()
+            .expect("failed to start VictoriaMetrics container");
+
+        let host_port = docker_mapped_port(CONTAINER_NAME, 8428);
+        let vm_url = format!("http://localhost:{}", host_port);
+
+        // Wait for VM to be ready
+        let http_client = Client::new();
+        let mut ready = false;
+        for _ in 0..60 {
+            if http_client
+                .get(format!("{}/health", vm_url))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        assert!(ready, "VictoriaMetrics did not become ready");
+
+        let workout = WorkoutMetrics {
+            username: "testuser".to_string(),
+            machine_type: "rower".to_string(),
+            workout_type: "FixedTimeSplits".to_string(),
+            date: "2025-01-01".to_string(),
+            distance: 5000.0,
+            duration: 1200.0,
+            calories: 100.0,
+            spm: 24.0,
+            hr: 140.0,
+            rest_distance: 0.0,
+            rest_time: 0.0,
+            timestamp: Utc::now().timestamp() as f64,
+        };
+
+        let result = write_to_victoriametrics(&http_client, &vm_url, &workout, "test123").await;
+        assert!(
+            result.is_ok(),
+            "write to VM failed: {:?}",
+            result.err()
+        );
+
+        // Give VM a moment to index
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let now = Utc::now().timestamp();
+        let resp = http_client
+            .get(format!(
+                "{}/api/v1/query_range?query=workouts_distance_meters&start={}&end={}&step=60",
+                vm_url, now - 86400, now + 3600
+            ))
+            .send()
+            .await
+            .expect("failed to query VM");
+        let text = resp.text().await.expect("failed to read response");
+        assert!(
+            text.contains("workouts_distance_meters"),
+            "expected metric in VM response:\n{}",
+            text
+        );
+
+        // Clean up
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", CONTAINER_NAME])
+            .output();
+    }
+
+    /// Returns the host port mapped to the container's internal port.
+    fn docker_mapped_port(container_name: &str, internal_port: u16) -> u16 {
+        let output = std::process::Command::new("docker")
+            .args(["port", container_name, &format!("{}/tcp", internal_port)])
+            .output()
+            .expect("failed to run `docker port`");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.lines().next().unwrap_or("");
+        let port = line
+            .rsplit(':')
+            .next()
+            .unwrap_or(line.trim())
+            .trim()
+            .parse::<u16>()
+            .expect("failed to parse mapped port from `docker port` output");
+        port
+    }
 }
